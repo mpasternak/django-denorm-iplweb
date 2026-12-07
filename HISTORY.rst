@@ -1,6 +1,36 @@
 Changelog
 =========
 
+1.17.0 (unreleased)
+-------------------
+
+* psycopg (3) support. denorm now works with either PostgreSQL driver
+  Django supports, following whichever one Django's backend uses (Django
+  picks psycopg when it is installed, psycopg2 otherwise); neither driver is
+  imported unconditionally any more, so an environment with only psycopg
+  works. This allows Django's built-in connection pool
+  (``DATABASES[...]["OPTIONS"]["pool"]``), which requires psycopg. The few
+  driver-level calls live in the new ``denorm.pgdriver`` module.
+* ``denorm_queue`` on psycopg reads notifications through
+  ``connection.pgconn`` (``consume_input()`` plus ``notifies()``), the
+  counterpart of psycopg2's ``poll()``: same keepalive timeout, same
+  detection of a dead connection, notifications discarded as they are read
+  (they cannot pile up in psycopg's backlog), a flush dispatched on every
+  NOTIFY and on every keepalive timeout. Works on psycopg 3.1 and later.
+* ``denorm.retry`` reads the SQLSTATE from psycopg's ``sqlstate`` as well as
+  psycopg2's ``pgcode``, and ``is_connection_error()`` also recognises
+  psycopg's "the connection is closed" / "the connection is lost".
+* ``denorm_queue`` no longer exits when a reconnect fails while the database
+  is still unreachable: Django raises its own ``OperationalError`` from
+  ``connection.cursor()`` there, which the daemon did not treat as a lost
+  connection. It now backs off and retries, as for a dropped connection.
+* Tests: ``tox`` runs every environment on both drivers
+  (``...-psycopg2`` / ``...-psycopg3``); ``DENORM_TEST_DRIVER`` makes the
+  test settings fail fast when the environment holds the wrong driver. New
+  end-to-end tests run ``denorm_queue`` against a real database: NOTIFY
+  dispatch, reconnect after ``pg_terminate_backend`` and consumption of
+  real notifications.
+
 1.16.0 (2026-11-14)
 -------------------
 

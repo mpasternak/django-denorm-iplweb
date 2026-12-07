@@ -32,7 +32,8 @@ Supported versions:
 
 Licensed under the BSD 3-Clause license.
 
-Requires Celery.
+Requires Celery. Works with either PostgreSQL driver Django supports, psycopg (3)
+or psycopg2, whichever Django's backend uses; neither is a hard dependency.
 
 Reasons for this fork being PostgreSQL-only:
 

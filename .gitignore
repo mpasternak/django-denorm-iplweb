@@ -41,3 +41,4 @@ uv.lock
 example.db
 example/photos
 django_denorm_iplweb.egg-info
+.venv-*/
