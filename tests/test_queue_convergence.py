@@ -24,7 +24,6 @@ import time
 
 import pytest
 from django.contrib.contenttypes.models import ContentType
-from django.db import connection
 
 from denorm.db import const
 
@@ -186,16 +185,18 @@ def test_flush_via_queue_pass_cap(transactional_db, denorm_triggers, live_worker
 
 
 def _drain_notifies(pg_con, timeout=2.0):
-    """Poll a raw psycopg2 LISTEN connection for NOTIFY messages."""
+    """Wait on a raw LISTEN connection (psycopg2 or psycopg 3) for NOTIFY
+    messages, the way denorm_queue does; return how many arrived."""
+    from denorm import pgdriver
+
     deadline = time.time() + timeout
+    received = 0
     while time.time() < deadline:
         if select.select([pg_con], [], [], 0.2) != ([], [], []):
-            pg_con.poll()
-            if pg_con.notifies:
+            received += pgdriver.drain_notifies(pg_con)
+            if received:
                 break
-    msgs = list(pg_con.notifies)
-    pg_con.notifies.clear()
-    return msgs
+    return received
 
 
 def test_notify_suppressed_during_flush_but_not_genuine_write(
@@ -211,20 +212,16 @@ def test_notify_suppressed_during_flush_but_not_genuine_write(
     from denorm.models import DirtyInstance
 
     # Raw LISTEN connection on a SECOND backend (mirror the deadlock-suite
-    # reconnect test). Must be its own psycopg2 connection in autocommit.
-    import psycopg2
+    # reconnect test). Must be its own driver connection (psycopg2 or psycopg
+    # 3, whichever Django uses) in autocommit.
+    from django.db import connections
 
-    db = connection.settings_dict
-    listen_conn = psycopg2.connect(
-        dbname=db["NAME"],
-        user=db["USER"],
-        password=db["PASSWORD"],
-        host=db["HOST"],
-        port=db["PORT"],
-    )
-    listen_conn.set_isolation_level(
-        psycopg2.extensions.ISOLATION_LEVEL_AUTOCOMMIT
-    )
+    from denorm import pgdriver
+
+    listen_wrapper = connections.create_connection("default")
+    listen_wrapper.ensure_connection()
+    listen_conn = listen_wrapper.connection
+    pgdriver.set_autocommit(listen_conn)
     try:
         with listen_conn.cursor() as cur:
             cur.execute(f"LISTEN {const.DENORM_QUEUE_NAME};")
@@ -257,13 +254,13 @@ def test_notify_suppressed_during_flush_but_not_genuine_write(
         denorms.flush()
         assert not DirtyInstance.objects.exists(), "flush did not drain"
         suppressed = _drain_notifies(listen_conn, timeout=3.0)
-        assert suppressed == [], (
+        assert suppressed == 0, (
             "denorms.flush() fired a NOTIFY on the denorm queue channel; "
             "flush-internal marker INSERTs must be suppressed via the "
             "denorm.flushing GUC."
         )
     finally:
-        listen_conn.close()
+        listen_wrapper.close()
 
 
 # ---------------------------------------------------------------------------

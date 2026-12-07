@@ -17,14 +17,16 @@ from __future__ import annotations
 import logging
 import time as time_mod
 
-import psycopg2
 import pytest
 from django.db import InterfaceError, OperationalError
 
-from denorm import denorms, tasks
+from denorm import denorms, pgdriver, tasks
 from denorm.conf import settings as denorm_settings
 from denorm.management.commands import denorm_queue as queue_mod
 from denorm.retry import is_connection_error
+
+# The OperationalError of the driver Django uses (psycopg first, like Django).
+DriverOperationalError = pgdriver.DRIVER_OPERATIONAL_ERRORS[0]
 
 SERVER_CLOSED = (
     "server closed the connection unexpectedly\n"
@@ -33,11 +35,12 @@ SERVER_CLOSED = (
 )
 
 
-def _with_pgcode(exc_class, message, pgcode):
+def _with_pgcode(exc_class, message, pgcode, attr="pgcode"):
     exc = exc_class(message)
-    # psycopg2 exposes pgcode as a read-only attribute; a subclass lets the
-    # test set it the way a real server error would carry it.
-    exc.__cause__ = type("FakePgError", (psycopg2.OperationalError,), {"pgcode": pgcode})(message)
+    # The drivers expose the SQLSTATE as a read-only attribute (psycopg2:
+    # pgcode, psycopg 3: sqlstate); a subclass lets the test set it the way a
+    # real server error would carry it.
+    exc.__cause__ = type("FakePgError", (DriverOperationalError,), {attr: pgcode})(message)
     return exc
 
 
@@ -46,6 +49,8 @@ def _mock_connection():
 
     conn_wrapper = MagicMock()
     conn_wrapper.connection.notifies = []
+    # psycopg 3 path: no notification pending.
+    conn_wrapper.connection.pgconn.notifies.return_value = None
     return conn_wrapper
 
 
@@ -61,11 +66,15 @@ def _mock_connection():
             "FATAL:  the database system is shutting down"
         ),
         OperationalError("could not connect to server: Connection refused"),
-        psycopg2.OperationalError(SERVER_CLOSED),
+        *[cls(SERVER_CLOSED) for cls in pgdriver.DRIVER_OPERATIONAL_ERRORS],
         InterfaceError("connection already closed"),
-        psycopg2.InterfaceError("connection already closed"),
+        *[cls("connection already closed") for cls in pgdriver.DRIVER_INTERFACE_ERRORS],
+        # psycopg 3 messages for a connection that is already gone.
+        OperationalError("the connection is closed"),
+        OperationalError("consuming input failed: server closed the connection unexpectedly"),
         _with_pgcode(OperationalError, "terminating connection due to administrator command", "57P01"),
         _with_pgcode(OperationalError, "connection failure", "08006"),
+        _with_pgcode(OperationalError, "terminating connection", "57P01", attr="sqlstate"),
     ],
 )
 def test_is_connection_error_true(exc):
@@ -78,6 +87,7 @@ def test_is_connection_error_true(exc):
         OperationalError("deadlock detected"),
         _with_pgcode(OperationalError, "deadlock detected", "40P01"),
         _with_pgcode(OperationalError, "could not serialize access", "40001"),
+        _with_pgcode(OperationalError, "deadlock detected", "40P01", attr="sqlstate"),
         OperationalError('relation "foo" does not exist'),
         ValueError(SERVER_CLOSED),
     ],
@@ -220,7 +230,7 @@ def test_daemon_warns_during_grace_then_errors_every_repeat(
 
     def fake_loop(run_once=False):
         if clock.now < fail_until:
-            raise psycopg2.OperationalError(SERVER_CLOSED)
+            raise DriverOperationalError(SERVER_CLOSED)
         # Connected: simulate the reset _listen_loop performs, then exit.
         cmd._backoff = cmd.base_backoff
 
@@ -248,7 +258,7 @@ def test_daemon_short_outage_logs_no_error(monkeypatch, caplog, clock, outage_se
 
     def fake_loop(run_once=False):
         if clock.now < fail_until:
-            raise psycopg2.OperationalError(SERVER_CLOSED)
+            raise DriverOperationalError(SERVER_CLOSED)
 
     monkeypatch.setattr(cmd, "_listen_loop", fake_loop)
 
@@ -281,5 +291,5 @@ def test_daemon_reconnect_resets_outage_clock(monkeypatch, caplog, clock, outage
     # WARNING, not an immediate ERROR carried over from the previous outage.
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger=queue_mod.__name__):
-        cmd._report_connection_loss(psycopg2.OperationalError(SERVER_CLOSED))
+        cmd._report_connection_loss(DriverOperationalError(SERVER_CLOSED))
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]

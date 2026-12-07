@@ -232,8 +232,8 @@ def test_denorm_queue_survives_listen_connection_drop(
             # LISTEN) runs EAGERLY here, i.e. inline in this thread. Its body
             # issues Django ORM queries against connections["default"] — the
             # very connection denorm_queue has just grabbed as its raw
-            # psycopg2 LISTEN socket and switched to AUTOCOMMIT isolation via
-            # set_isolation_level() (behind Django's back). The eager ORM
+            # driver LISTEN socket and switched to autocommit (behind
+            # Django's back). The eager ORM
             # query corrupts that shared connection's state and Postgres
             # closes it ("server closed the connection unexpectedly"), which
             # AttributeError/OperationalError treats as a connection drop ->

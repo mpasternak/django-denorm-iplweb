@@ -3,21 +3,24 @@ import select
 import sys
 import time
 
-import psycopg2
-import psycopg2.extensions
 from django.core.management.base import BaseCommand
-from django.db import connection, connections
+from django.db import InterfaceError, OperationalError, connection, connections
 
 from denorm.conf import settings as denorm_settings
+from denorm import pgdriver
 from denorm.db import const
 from denorm.tasks import flush_via_queue
 
 logger = logging.getLogger(__name__)
 
-# psycopg2 errors that mean "the LISTEN connection is dead, reconnect."
+# Errors that mean "the LISTEN connection is dead, reconnect": the driver's
+# own classes (psycopg or psycopg2, whichever is installed) raised on the raw
+# connection, plus Django's wrappers raised through its cursor.
 _CONNECTION_ERRORS = (
-    psycopg2.OperationalError,
-    psycopg2.InterfaceError,
+    *pgdriver.DRIVER_OPERATIONAL_ERRORS,
+    *pgdriver.DRIVER_INTERFACE_ERRORS,
+    OperationalError,
+    InterfaceError,
     # On hard backend termination the cursor's reply is empty and psycopg2
     # raises AttributeError on a NoneType inside its result parsing path.
     AttributeError,
@@ -77,7 +80,7 @@ class Command(BaseCommand):
             except _CONNECTION_ERRORS as e:
                 self._report_connection_loss(e)
                 # Drop Django's cached connection so the next .cursor() call
-                # establishes a fresh psycopg2 connection.
+                # establishes a fresh driver connection.
                 try:
                     connections["default"].close()
                 except Exception:
@@ -135,7 +138,7 @@ class Command(BaseCommand):
         # registered on the connection itself and outlives the cursor.
         with connection.cursor() as crs:
             pg_con = connection.connection
-            pg_con.set_isolation_level(psycopg2.extensions.ISOLATION_LEVEL_AUTOCOMMIT)
+            pgdriver.set_autocommit(pg_con)
             crs.execute(f"LISTEN {const.DENORM_QUEUE_NAME}")
 
         # We connected: clear any accumulated reconnect backoff so the next drop
@@ -173,15 +176,14 @@ class Command(BaseCommand):
                 # the wait. Loop again; KeyboardInterrupt still propagates to
                 # handle() for a clean exit.
                 continue
-            # poll() raises on a dead connection — propagate so handle() can
-            # reconnect with backoff. On a keepalive timeout we still poll, so a
-            # connection that died silently between NOTIFYs is surfaced.
-            pg_con.poll()
-            # Spec 1.1: poll() appends every NOTIFY to pg_con.notifies and
-            # never removes them — drain, or this daemon leaks memory under
-            # sustained write traffic. The payload is empty; arrival is the
+            # Reading the connection raises on a dead connection — propagate so
+            # handle() can reconnect with backoff. On a keepalive timeout we
+            # still read, so a connection that died silently between NOTIFYs is
+            # surfaced. Spec 1.1: the notifications are discarded, not kept, or
+            # this daemon leaks memory under sustained write traffic (see
+            # pgdriver.drain_notifies). The payload is empty; arrival is the
             # only signal.
-            del pg_con.notifies[:]
+            pgdriver.drain_notifies(pg_con)
             # Dispatch on BOTH a NOTIFY and a pure keepalive timeout. The
             # keepalive dispatch is a bounded lost-wakeup backstop: a marker can
             # be committed while a flush_via_queue is mid-run and have its NOTIFY

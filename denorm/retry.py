@@ -24,7 +24,10 @@ RETRYABLE_PGCODES = frozenset({"40001", "40P01"})
 
 
 def _pgcode(exc: BaseException) -> str | None:
-    """Pull the PG SQLSTATE off a Django-wrapped exception, if present."""
+    """Pull the PG SQLSTATE off a Django-wrapped exception, if present.
+
+    psycopg2 calls it ``pgcode``, psycopg (3) ``sqlstate``.
+    """
     for candidate in (
         exc,
         getattr(exc, "__cause__", None),
@@ -32,7 +35,7 @@ def _pgcode(exc: BaseException) -> str | None:
     ):
         if candidate is None:
             continue
-        pgcode = getattr(candidate, "pgcode", None)
+        pgcode = getattr(candidate, "pgcode", None) or getattr(candidate, "sqlstate", None)
         if pgcode:
             return pgcode
     return None
@@ -58,8 +61,9 @@ def is_retryable(exc: BaseException) -> bool:
 # admin_shutdown, crash_shutdown, cannot_connect_now (startup/recovery).
 CONNECTION_LOSS_PGCODES = frozenset({"57P01", "57P02", "57P03"})
 
-# Fallback substrings for errors raised client-side by psycopg2: a dropped
-# socket has no SQLSTATE at all. Lowercased.
+# Fallback substrings for errors raised client-side by the driver (psycopg2
+# or psycopg 3): a dropped socket has no SQLSTATE at all. Most come from
+# libpq and read the same in both drivers. Lowercased.
 CONNECTION_LOSS_MESSAGES = (
     "server closed the connection unexpectedly",
     "connection already closed",
@@ -74,6 +78,9 @@ CONNECTION_LOSS_MESSAGES = (
     "could not receive data from server",
     "could not send data to server",
     "could not translate host name",
+    # psycopg (3) only: an operation on a connection already marked bad.
+    "the connection is closed",
+    "the connection is lost",
 )
 
 
@@ -90,13 +97,13 @@ def is_connection_error(exc: BaseException) -> bool:
         from django.db import InterfaceError, OperationalError
     except ImportError:
         return False
-    import psycopg2
+    from denorm.pgdriver import DRIVER_INTERFACE_ERRORS, DRIVER_OPERATIONAL_ERRORS
 
-    if isinstance(exc, (InterfaceError, psycopg2.InterfaceError)):
+    if isinstance(exc, (InterfaceError, *DRIVER_INTERFACE_ERRORS)):
         # psycopg2 raises InterfaceError ("connection already closed") when a
         # cursor is used on a connection whose socket is already gone.
         return True
-    if not isinstance(exc, (OperationalError, psycopg2.OperationalError)):
+    if not isinstance(exc, (OperationalError, *DRIVER_OPERATIONAL_ERRORS)):
         return False
     code = _pgcode(exc)
     if code is not None:
