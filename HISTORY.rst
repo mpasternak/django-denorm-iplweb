@@ -1,7 +1,7 @@
 Changelog
 =========
 
-1.17.0 (unreleased)
+1.17.0 (2026-12-07)
 -------------------
 
 * psycopg (3) support. denorm now works with either PostgreSQL driver
