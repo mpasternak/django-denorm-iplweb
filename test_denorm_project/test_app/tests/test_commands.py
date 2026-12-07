@@ -1,6 +1,8 @@
 """Management-command tests (denorm_sql / denorm_rebuild / ...)."""
 
+import time
 from io import StringIO
+from unittest import skipIf
 from unittest.mock import patch
 
 from django.core.management import call_command
@@ -8,6 +10,8 @@ from django.db import connection
 from django.test import TransactionTestCase
 
 import denorm
+from denorm import pgdriver
+from denorm.db import const
 from denorm.management.commands.denorm_rebuild import Command as DenormRebuildCommand
 
 
@@ -27,12 +31,11 @@ class CommandsTestCase(TransactionTestCase):
         # one after the select() wake-up.
         self.assertEqual(flush_via_queue.delay.call_count, 2)
 
+    @skipIf(pgdriver.is_psycopg3(), "psycopg2 only: psycopg 3 has no connection.notifies list")
     @patch("select.select")
     @patch("denorm.tasks.flush_via_queue")
     def test_denorm_queue_drains_notifications(self, flush_via_queue, select):
         "spec 1.1: poll()ed notifications must be drained, not accumulated forever."
-        from django.db import connection
-
         connection.cursor()  # ensure the connection exists
         pg_con = connection.connection
         # Simulate notifications a previous poll() appended.
@@ -47,6 +50,40 @@ class CommandsTestCase(TransactionTestCase):
             "denorm_queue must drain pg_con.notifies after poll(); the list "
             "grows without bound in this long-running daemon otherwise.",
         )
+
+    @patch("denorm.management.commands.denorm_queue.flush_via_queue")
+    def test_denorm_queue_consumes_real_notifications(self, flush_via_queue):
+        "spec 1.1, on either driver: NOTIFYs that arrived are read and nothing is left queued."
+        from django.db import connections
+
+        notifier = connections.create_connection("default")
+
+        def notify_then_wake(*args):
+            # Runs in place of the daemon's select(): LISTEN is registered by
+            # now, so these NOTIFYs are delivered to the daemon's connection.
+            with notifier.cursor() as c:
+                c.execute(f"NOTIFY {const.DENORM_QUEUE_NAME}")
+                c.execute(f"NOTIFY {const.DENORM_QUEUE_NAME}, 'second'")
+            time.sleep(0.5)  # let them reach the daemon's socket
+            return ([], [], [])
+
+        try:
+            with patch("select.select", side_effect=notify_then_wake):
+                call_command("denorm_queue", run_once=True)
+        finally:
+            notifier.close()
+
+        self.assertEqual(flush_via_queue.delay.call_count, 2)
+        # Read the socket once more: had the daemon not consumed the
+        # notifications, they would surface here.
+        pg_con = connection.connection
+        if pgdriver.is_psycopg3():
+            pg_con.pgconn.consume_input()
+            self.assertIsNone(pg_con.pgconn.notifies())
+            self.assertFalse(getattr(pg_con, "_notifies_backlog", None))
+        else:
+            pg_con.poll()
+            self.assertEqual(list(pg_con.notifies), [])
 
     def test_makemigrations(self):
         "Test makemigrations command."

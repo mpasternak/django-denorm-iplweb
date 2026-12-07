@@ -16,9 +16,10 @@ from __future__ import annotations
 import time as time_mod
 from unittest.mock import MagicMock
 
-import psycopg2
-
+from denorm import pgdriver
 from denorm.management.commands import denorm_queue as mod
+
+DriverOperationalError = pgdriver.DRIVER_OPERATIONAL_ERRORS[0]
 
 
 def test_handle_resets_backoff_after_successful_connection(monkeypatch):
@@ -34,7 +35,7 @@ def test_handle_resets_backoff_after_successful_connection(monkeypatch):
         # a connection drop, twice; then a clean exit.
         cmd._backoff = 1.0
         if calls["n"] <= 2:
-            raise psycopg2.OperationalError("connection dropped")
+            raise DriverOperationalError("connection dropped")
 
     monkeypatch.setattr(cmd, "_listen_loop", fake_loop)
 
@@ -57,7 +58,7 @@ def test_handle_escalates_backoff_while_disconnected(monkeypatch):
         # Never reaches the reset point (connection never re-established).
         calls["n"] += 1
         if calls["n"] <= 3:
-            raise psycopg2.OperationalError("still down")
+            raise DriverOperationalError("still down")
 
     monkeypatch.setattr(cmd, "_listen_loop", fake_loop)
 
@@ -66,11 +67,37 @@ def test_handle_escalates_backoff_while_disconnected(monkeypatch):
     assert sleeps == [1.0, 2.0, 4.0]
 
 
+def test_handle_reconnects_on_django_wrapped_connection_error(monkeypatch):
+    # A reconnect while the database still refuses connections fails inside
+    # Django's connection.cursor(), which raises django.db.OperationalError
+    # (not a driver class). That must back off and retry, not end the daemon.
+    from django.db import OperationalError
+
+    cmd = mod.Command()
+    sleeps = []
+    monkeypatch.setattr(time_mod, "sleep", lambda s: sleeps.append(s))
+
+    calls = {"n": 0}
+
+    def fake_loop(run_once=False):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise OperationalError("connection to server failed: Connection refused")
+
+    monkeypatch.setattr(cmd, "_listen_loop", fake_loop)
+
+    cmd.handle(run_once=False)
+
+    assert sleeps == [1.0, 2.0]
+
+
 def _wire_fake_connection(monkeypatch):
     """Patch module-level connection/flush so _listen_loop can run unitarily."""
     conn_wrapper = MagicMock()
     pg_con = MagicMock()
     conn_wrapper.connection = pg_con
+    # psycopg 3 path: no notification pending.
+    pg_con.pgconn.notifies.return_value = None
     monkeypatch.setattr(mod, "connection", conn_wrapper)
     monkeypatch.setattr(mod.flush_via_queue, "delay", lambda: None)
     return conn_wrapper, pg_con

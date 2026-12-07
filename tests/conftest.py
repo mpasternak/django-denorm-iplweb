@@ -45,7 +45,7 @@ def thread_runner():
                 # Force-close this thread's Django connection. After a
                 # failed transaction.atomic() the connection may be in
                 # "needs rollback" state; close() will roll it back and
-                # release the underlying psycopg2 socket so the test DB
+                # release the underlying driver socket so the test DB
                 # can be dropped at teardown.
                 for alias in connections:
                     try:
